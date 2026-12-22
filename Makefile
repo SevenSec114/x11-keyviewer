@@ -1,10 +1,6 @@
-CC      = cc
-CFLAGS  = -O2 -Wall
-LDFLAGS = -lX11 -lXrender -lXext -lpthread
-
 build:
 	@mkdir -p out
-	@$(CC) $(CFLAGS) keyviewer.c ws.c -o out/keyviewer $(LDFLAGS)
+	@cc -O2 -Wall keyviewer.c ws.c -o out/keyviewer -lX11 -lXrender -lXext -lpthread
 
 osu: build
 	@./out/keyviewer z c x

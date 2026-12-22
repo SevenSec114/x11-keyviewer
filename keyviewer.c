@@ -15,8 +15,6 @@
 
 /* config */
 #define MAX_KEYS 16
-#define MOVE_KEY "ctrl+alt+shift+m"
-#define MAX_MOVE_KEYS 4
 #define MAX_BARS 512
 #define WIN_W 600
 #define WIN_H 300
@@ -26,7 +24,7 @@
 #define KEY_MARGIN 5
 #define BAR_WIDTH 68
 #define BAR_SPEED 360.0f
-#define FPS 120.0
+#define FPS 360.0
 #define FRAME_US (1000000.0 / FPS)
 
 static const char **g_key_names = NULL;
@@ -62,15 +60,20 @@ static XImage *g_ximg = NULL;
 static unsigned int *g_pixels = NULL;
 static int g_running = 1;
 static int g_win_x, g_win_y;
-static int g_drag_armed;
-static int g_dragging;
-static KeyCode g_move_keycodes[MAX_MOVE_KEYS];
-static int g_move_key_count;
-static int g_drag_px, g_drag_py;
 static KeyState g_keys[MAX_KEYS];
 static Bar g_bars[MAX_BARS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_window_shown = 1;
+static Window g_target = 0;
+static double g_last_attach = 0;
+static XRectangle g_rects[MAX_BARS + MAX_KEYS + 1];
+static int g_rect_count;
+
+static int x_error_handler(Display *dpy, XErrorEvent *ev) {
+  if (ev->error_code != BadWindow)
+    fprintf(stderr, "X error %d on 0x%lx\n", ev->error_code, ev->resourceid);
+  return 0;
+}
 
 static double now_sec(void) {
   struct timeval tv;
@@ -99,23 +102,6 @@ static void set_always_on_top(void) {
                   (unsigned char *)atoms, 3);
 }
 
-static void set_drag_mode(int on) {
-  g_drag_armed = on;
-
-  XSetWindowAttributes swa;
-  memset(&swa, 0, sizeof(swa));
-  swa.event_mask =
-      ExposureMask | StructureNotifyMask |
-      (on ? (ButtonPressMask | ButtonReleaseMask | PointerMotionMask) : 0);
-  XChangeWindowAttributes(g_dpy, g_win, CWEventMask, &swa);
-
-  XRectangle rect = {0, 0, (unsigned short)(on ? WIN_W : 0),
-                     (unsigned short)(on ? WIN_H : 0)};
-  XShapeCombineRectangles(g_dpy, g_win, ShapeInput, 0, 0, &rect, 1, ShapeSet,
-                          YXBanded);
-  XFlush(g_dpy);
-}
-
 static int find_argb_visual(void) {
   XRenderPictFormat *fmt = XRenderFindStandardFormat(g_dpy, PictStandardARGB32);
 
@@ -140,15 +126,8 @@ static int find_argb_visual(void) {
   return 0;
 }
 
-static void create_window(void) {
-  g_screen = DefaultScreen(g_dpy);
+static void map_window(void) {
   Window root = RootWindow(g_dpy, g_screen);
-
-  if (!find_argb_visual()) {
-    g_visual = DefaultVisual(g_dpy, g_screen);
-    g_depth = DefaultDepth(g_dpy, g_screen);
-    g_cmap = DefaultColormap(g_dpy, g_screen);
-  }
 
   XSetWindowAttributes swa;
   memset(&swa, 0, sizeof(swa));
@@ -158,10 +137,7 @@ static void create_window(void) {
   swa.colormap = g_cmap;
   swa.event_mask = ExposureMask | StructureNotifyMask;
 
-  int x = WIN_X ? WIN_X : (DisplayWidth(g_dpy, g_screen) - WIN_W) / 2;
-  int y = WIN_Y ? WIN_Y : (DisplayHeight(g_dpy, g_screen) - WIN_H) - 100;
-
-  g_win = XCreateWindow(g_dpy, root, x, y, WIN_W, WIN_H, 0, g_depth,
+  g_win = XCreateWindow(g_dpy, root, g_win_x, g_win_y, WIN_W, WIN_H, 0, g_depth,
                         InputOutput, g_visual,
                         CWOverrideRedirect | CWBackPixel | CWBorderPixel |
                             CWColormap | CWEventMask,
@@ -170,9 +146,17 @@ static void create_window(void) {
   set_window_type();
   set_always_on_top();
 
-  g_win_x = x;
-  g_win_y = y;
-  set_drag_mode(0);
+  XShapeCombineRectangles(g_dpy, g_win, ShapeInput, 0, 0, NULL, 0, ShapeSet,
+                          Unsorted);
+
+  if (g_gc)
+    XFreeGC(g_dpy, g_gc);
+  g_gc = XCreateGC(g_dpy, g_win, 0, NULL);
+
+  if (!g_window_shown) {
+    XSync(g_dpy, False);
+    return;
+  }
 
   XMapWindow(g_dpy, g_win);
   XSync(g_dpy, False);
@@ -183,14 +167,89 @@ static void create_window(void) {
     if (ev.type == MapNotify)
       break;
   }
+}
 
-  g_gc = XCreateGC(g_dpy, g_win, 0, NULL);
+static void create_window(void) {
+  g_screen = DefaultScreen(g_dpy);
+
+  if (!find_argb_visual()) {
+    g_visual = DefaultVisual(g_dpy, g_screen);
+    g_depth = DefaultDepth(g_dpy, g_screen);
+    g_cmap = DefaultColormap(g_dpy, g_screen);
+  }
+
+  g_win_x = WIN_X ? WIN_X : (DisplayWidth(g_dpy, g_screen) - WIN_W) / 2;
+  g_win_y = WIN_Y ? WIN_Y : (DisplayHeight(g_dpy, g_screen) - WIN_H) - 100;
+
+  map_window();
 
   g_pixels = (unsigned int *)calloc(WIN_W * WIN_H, sizeof(unsigned int));
   if (!g_pixels) {
     perror("calloc");
     exit(1);
   }
+}
+
+static int target_match(Window w) {
+  XWindowAttributes wa;
+  if (!XGetWindowAttributes(g_dpy, w, &wa) || wa.map_state != IsViewable)
+    return 0;
+
+  XClassHint hint;
+  if (!XGetClassHint(g_dpy, w, &hint))
+    return 0;
+
+  int hit = (hint.res_name && !strcmp(hint.res_name, "osu!")) ||
+            (hint.res_class && !strcmp(hint.res_class, "osu!"));
+  if (hint.res_name)
+    XFree(hint.res_name);
+  if (hint.res_class)
+    XFree(hint.res_class);
+  return hit;
+}
+
+static Window find_target(Window w) {
+  if (w != g_win && target_match(w))
+    return w;
+
+  Window root, parent, *children;
+  unsigned int count;
+  if (!XQueryTree(g_dpy, w, &root, &parent, &children, &count))
+    return 0;
+
+  Window found = 0;
+  for (int i = (int)count - 1; i >= 0 && !found; i--)
+    found = find_target(children[i]);
+
+  XFree(children);
+  return found;
+}
+
+static void attach_to_target(void) {
+  Window root = RootWindow(g_dpy, g_screen);
+  Window target = find_target(root);
+  if (!target)
+    return;
+
+  Window child;
+  int wx, wy, tx, ty;
+  if (!XTranslateCoordinates(g_dpy, g_win, root, 0, 0, &wx, &wy, &child))
+    return;
+  if (!XTranslateCoordinates(g_dpy, target, root, 0, 0, &tx, &ty, &child))
+    return;
+
+  int rel_x = wx - tx;
+  int rel_y = wy - ty;
+
+  XReparentWindow(g_dpy, g_win, target, rel_x, rel_y);
+  if (g_window_shown)
+    XMapRaised(g_dpy, g_win);
+  XSync(g_dpy, False);
+
+  g_win_x = rel_x;
+  g_win_y = rel_y;
+  g_target = target;
+  fprintf(stderr, "attached to 0x%lx\n", target);
 }
 
 static KeyCode name_to_keycode(const char *name) {
@@ -217,29 +276,6 @@ static KeyCode name_to_keycode(const char *name) {
     return 0;
   }
   return kc;
-}
-
-static void parse_move_keys(const char *spec) {
-  g_move_key_count = 0;
-  char buf[64];
-  snprintf(buf, sizeof(buf), "%s", spec);
-  for (char *tok = strtok(buf, "+"); tok; tok = strtok(NULL, "+")) {
-    if (g_move_key_count == MAX_MOVE_KEYS) {
-      return;
-    }
-    KeyCode kc = name_to_keycode(tok);
-    if (!kc)
-      return;
-    g_move_keycodes[g_move_key_count++] = kc;
-  }
-}
-
-static int keys_down(const char *keys_return, const KeyCode *kcs, int n) {
-  for (int i = 0; i < n; i++) {
-    if (!(keys_return[kcs[i] / 8] & (1 << (kcs[i] % 8))))
-      return 0;
-  }
-  return 1;
 }
 
 static inline unsigned int blend(unsigned int dst, unsigned int src) {
@@ -301,12 +337,37 @@ static void fill_rect_alpha(int x0, int y0, int w, int h, unsigned int rgb,
   fill_rect(x0, y0, w, h, color);
 }
 
+static void add_rect(int x, int y, int w, int h) {
+  if (x < 0) {
+    w += x;
+    x = 0;
+  }
+  if (y < 0) {
+    h += y;
+    y = 0;
+  }
+  if (x + w > WIN_W)
+    w = WIN_W - x;
+  if (y + h > WIN_H)
+    h = WIN_H - y;
+  if (w <= 0 || h <= 0)
+    return;
+  if (g_rect_count == (int)(sizeof(g_rects) / sizeof(g_rects[0])))
+    return;
+  XRectangle *r = &g_rects[g_rect_count++];
+  r->x = (short)x;
+  r->y = (short)y;
+  r->width = (unsigned short)w;
+  r->height = (unsigned short)h;
+}
+
 static void draw_key(int idx) {
   int ix = (int)g_keys[idx].x;
   int iy = (int)g_keys[idx].y;
   unsigned int rgb = g_color_bar & 0xFFFFFF;
   float alpha = (g_color_bar >> 24) / 255.0f;
   fill_rect_alpha(ix, iy, KEY_W, 2, rgb, alpha);
+  add_rect(ix, iy, KEY_W, 2);
 }
 
 static void draw_bar(const Bar *b) {
@@ -318,9 +379,20 @@ static void draw_bar(const Bar *b) {
   int by = (int)(b->y - bh);
   unsigned int rgb = g_color_bar & 0xFFFFFF;
   fill_rect_alpha(bx, by, bw, bh, rgb, b->alpha);
+  add_rect(bx, by, bw, bh);
+}
+
+static void apply_shape(void) {
+  if (!g_win)
+    return;
+
+  XShapeCombineRectangles(g_dpy, g_win, ShapeBounding, 0, 0, g_rects,
+                          g_rect_count, ShapeSet, Unsorted);
 }
 
 static void present_buffer(void) {
+  if (!g_win)
+    return;
   if (!g_ximg) {
     g_ximg = XCreateImage(g_dpy, g_visual, g_depth, ZPixmap, 0,
                           (char *)g_pixels, WIN_W, WIN_H, 32, 0);
@@ -358,6 +430,8 @@ static void update_and_render(double dt) {
 
   pthread_mutex_lock(&g_lock);
 
+  g_rect_count = 0;
+
   for (int i = 0; i < MAX_BARS; i++) {
     Bar *b = &g_bars[i];
     if (b->active == 0)
@@ -380,31 +454,17 @@ static void update_and_render(double dt) {
     draw_key(i);
   }
 
-  if (g_drag_armed || g_dragging) {
-    fill_rect_alpha(0, 0, WIN_W, 2, 0xFFFFFF, 1.0f);
-    fill_rect_alpha(0, WIN_H - 2, WIN_W, 2, 0xFFFFFF, 1.0f);
-    fill_rect_alpha(0, 0, 2, WIN_H, 0xFFFFFF, 1.0f);
-    fill_rect_alpha(WIN_W - 2, 0, 2, WIN_H, 0xFFFFFF, 1.0f);
-  }
-
   pthread_mutex_unlock(&g_lock);
 
+  apply_shape();
   present_buffer();
 }
 
 static void *input_thread(void *arg) {
   (void)arg;
   char keys_return[32];
-  int move_was = 0;
   while (g_running) {
     XQueryKeymap(g_dpy, keys_return);
-
-    if (g_move_key_count) {
-      int down = keys_down(keys_return, g_move_keycodes, g_move_key_count);
-      if (down && !move_was)
-        set_drag_mode(!g_drag_armed);
-      move_was = down;
-    }
 
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_key_count; i++) {
@@ -450,10 +510,9 @@ int main(int argc, char **argv) {
   }
   XInitThreads();
   g_dpy = XOpenDisplay(NULL);
+  XSetErrorHandler(x_error_handler);
   create_window();
   init_keys();
-
-  parse_move_keys(MOVE_KEY);
 
   pthread_t tid, ws_tid;
   pthread_create(&tid, NULL, input_thread, NULL);
@@ -464,19 +523,16 @@ int main(int argc, char **argv) {
     while (XPending(g_dpy)) {
       XEvent ev;
       XNextEvent(g_dpy, &ev);
-      if (ev.type == ButtonPress && ev.xbutton.button == Button1 &&
-          g_drag_armed) {
-        g_drag_px = ev.xbutton.x;
-        g_drag_py = ev.xbutton.y;
-        g_dragging = 1;
-      } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
-        g_dragging = 0;
-        set_drag_mode(0);
-      } else if (ev.type == MotionNotify && g_dragging) {
-        g_win_x += ev.xmotion.x - g_drag_px;
-        g_win_y += ev.xmotion.y - g_drag_py;
-        XMoveWindow(g_dpy, g_win, g_win_x, g_win_y);
+      if (ev.type == DestroyNotify && ev.xany.window == g_win) {
+        g_win = 0;
+        g_target = 0;
+        map_window();
       }
+    }
+
+    if (!g_target && t_prev - g_last_attach > 1.0) {
+      g_last_attach = t_prev;
+      attach_to_target();
     }
 
     double t = now_sec();
