@@ -11,6 +11,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "ws.h"
+
 /* config */
 #define MAX_KEYS 16
 #define MOVE_KEY "ctrl+alt+shift+m"
@@ -68,6 +70,7 @@ static int g_drag_px, g_drag_py;
 static KeyState g_keys[MAX_KEYS];
 static Bar g_bars[MAX_BARS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_window_shown = 1;
 
 static double now_sec(void) {
   struct timeval tv;
@@ -452,8 +455,9 @@ int main(int argc, char **argv) {
 
   parse_move_keys(MOVE_KEY);
 
-  pthread_t tid;
+  pthread_t tid, ws_tid;
   pthread_create(&tid, NULL, input_thread, NULL);
+  pthread_create(&ws_tid, NULL, ws_thread, NULL);
 
   double t_prev = now_sec();
   while (g_running) {
@@ -481,6 +485,16 @@ int main(int argc, char **argv) {
     if (dt > 0.1)
       dt = 0.1;
 
+    int show = ws_in_gameplay;
+    if (show != g_window_shown) {
+      g_window_shown = show;
+      if (show)
+        XMapWindow(g_dpy, g_win);
+      else
+        XUnmapWindow(g_dpy, g_win);
+      XFlush(g_dpy);
+    }
+
     update_and_render(dt);
 
     double elapsed = now_sec() - t;
@@ -490,6 +504,7 @@ int main(int argc, char **argv) {
   }
 
   pthread_join(tid, NULL);
+  pthread_join(ws_tid, NULL);
   XDestroyWindow(g_dpy, g_win);
   if (g_cmap != DefaultColormap(g_dpy, g_screen))
     XFreeColormap(g_dpy, g_cmap);

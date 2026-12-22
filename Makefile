@@ -3,12 +3,13 @@ CFLAGS  = -O2 -Wall
 LDFLAGS = -lX11 -lXrender -lXext -lpthread
 
 build:
-	@$(CC) $(CFLAGS) keyviewer.c -o keyviewer $(LDFLAGS)
+	@mkdir -p out
+	@$(CC) $(CFLAGS) keyviewer.c ws.c -o out/keyviewer $(LDFLAGS)
 
 osu: build
-	@./keyviewer z c x
+	@./out/keyviewer z c x
 
 clean:
-	@rm -f keyviewer
+	@rm -rf out
 
 .PHONY: build osu clean
