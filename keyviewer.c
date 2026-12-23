@@ -13,28 +13,26 @@
 
 #include "ws.h"
 
-/* config */
+/* limits */
 #define MAX_KEYS 16
 #define MAX_BARS 512
-#define WIN_W 600
-#define WIN_H 300
-#define WIN_X 1464
-#define WIN_Y 650
-#define KEY_W 68
-#define KEY_MARGIN 5
-#define BAR_WIDTH 68
-#define BAR_SPEED 360.0f
-#define FPS 360.0
-#define FRAME_US (1000000.0 / FPS)
 
-static const char **g_key_names = NULL;
+static char g_cfg_keys[MAX_KEYS][32];
 static int g_key_count = 0;
 
-static unsigned int g_color_bar = 0xFF66BBFF;
+static int g_win_w;
+static int g_win_h;
+static int g_win_x;
+static int g_win_y;
+static int g_key_w;
+static int g_key_margin;
+static int g_bar_width;
+static float g_bar_speed;
+static float g_fps;
+static unsigned int g_color;
 
 typedef struct {
   int active;
-  int key_idx;
   float x, y;
   float height;
   float alpha;
@@ -54,12 +52,10 @@ static int g_screen;
 static int g_depth;
 static Visual *g_visual;
 static Colormap g_cmap;
-static XRenderPictFormat *g_fmt;
 static GC g_gc;
 static XImage *g_ximg = NULL;
 static unsigned int *g_pixels = NULL;
 static int g_running = 1;
-static int g_win_x, g_win_y;
 static KeyState g_keys[MAX_KEYS];
 static Bar g_bars[MAX_BARS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -103,8 +99,6 @@ static void set_always_on_top(void) {
 }
 
 static int find_argb_visual(void) {
-  XRenderPictFormat *fmt = XRenderFindStandardFormat(g_dpy, PictStandardARGB32);
-
   int nvi;
   XVisualInfo *vi = XGetVisualInfo(g_dpy, 0, NULL, &nvi);
   if (!vi)
@@ -117,7 +111,6 @@ static int find_argb_visual(void) {
       g_depth = vi[i].depth;
       g_cmap = XCreateColormap(g_dpy, RootWindow(g_dpy, g_screen), g_visual,
                                AllocNone);
-      g_fmt = fmt;
       XFree(vi);
       return 1;
     }
@@ -137,8 +130,8 @@ static void map_window(void) {
   swa.colormap = g_cmap;
   swa.event_mask = ExposureMask | StructureNotifyMask;
 
-  g_win = XCreateWindow(g_dpy, root, g_win_x, g_win_y, WIN_W, WIN_H, 0, g_depth,
-                        InputOutput, g_visual,
+  g_win = XCreateWindow(g_dpy, root, g_win_x, g_win_y, g_win_w, g_win_h, 0,
+                        g_depth, InputOutput, g_visual,
                         CWOverrideRedirect | CWBackPixel | CWBorderPixel |
                             CWColormap | CWEventMask,
                         &swa);
@@ -178,12 +171,9 @@ static void create_window(void) {
     g_cmap = DefaultColormap(g_dpy, g_screen);
   }
 
-  g_win_x = WIN_X ? WIN_X : (DisplayWidth(g_dpy, g_screen) - WIN_W) / 2;
-  g_win_y = WIN_Y ? WIN_Y : (DisplayHeight(g_dpy, g_screen) - WIN_H) - 100;
-
   map_window();
 
-  g_pixels = (unsigned int *)calloc(WIN_W * WIN_H, sizeof(unsigned int));
+  g_pixels = (unsigned int *)calloc(g_win_w * g_win_h, sizeof(unsigned int));
   if (!g_pixels) {
     perror("calloc");
     exit(1);
@@ -253,18 +243,6 @@ static void attach_to_target(void) {
 }
 
 static KeyCode name_to_keycode(const char *name) {
-  static const struct {
-    const char *short_name, *keysym;
-  } alias[] = {
-      {"ctrl", "Control_L"},
-      {"shift", "Shift_L"},
-      {"alt", "Alt_L"},
-      {"super", "Super_L"},
-  };
-  for (unsigned i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) {
-    if (strcmp(name, alias[i].short_name) == 0)
-      name = alias[i].keysym;
-  }
   KeySym ks = XStringToKeysym(name);
   if (ks == NoSymbol) {
     fprintf(stderr, "Unknown key name: %s\n", name);
@@ -276,6 +254,149 @@ static KeyCode name_to_keycode(const char *name) {
     return 0;
   }
   return kc;
+}
+
+static char *trim(char *s) {
+  while (*s == ' ' || *s == '\t')
+    s++;
+  char *e = s + strlen(s);
+  while (e > s && strchr(" \t\r\n", e[-1]))
+    e--;
+  *e = '\0';
+  return s;
+}
+
+enum {
+  CFG_KEYS,
+  CFG_WINDOW,
+  CFG_POSITION,
+  CFG_KEY_WIDTH,
+  CFG_KEY_MARGIN,
+  CFG_BAR_WIDTH,
+  CFG_BAR_SPEED,
+  CFG_FPS,
+  CFG_COLOR,
+  CFG_COUNT,
+};
+
+static const char *cfg_names[CFG_COUNT] = {
+    "keys",      "window",    "position", "key_width", "key_margin",
+    "bar_width", "bar_speed", "fps",      "color"};
+
+static int cfg_slot(const char *key) {
+  for (int i = 0; i < CFG_COUNT; i++)
+    if (!strcmp(key, cfg_names[i]))
+      return i;
+  return -1;
+}
+
+static int parse_keys(char *v) {
+  g_key_count = 0;
+  char *save = NULL;
+  for (char *tok = strtok_r(v, " \t", &save); tok;
+       tok = strtok_r(NULL, " \t", &save)) {
+    if (g_key_count == MAX_KEYS) {
+      fprintf(stderr, "keys: more than %d\n", MAX_KEYS);
+      return -1;
+    }
+    snprintf(g_cfg_keys[g_key_count], sizeof g_cfg_keys[0], "%s", tok);
+    g_key_count++;
+  }
+  if (!g_key_count) {
+    fprintf(stderr, "keys: empty\n");
+    return -1;
+  }
+  return 0;
+}
+
+static int parse_pair(char *v, int *a, int *b) {
+  if (sscanf(v, "%d %d", a, b) != 2) {
+    fprintf(stderr, "expected two integers: %s\n", v);
+    return -1;
+  }
+  return 0;
+}
+
+static int load_config(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    perror(path);
+    return -1;
+  }
+
+  unsigned int seen = 0;
+  int bad = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *hash = strchr(line, '#');
+    if (hash)
+      *hash = '\0';
+    char *rest = trim(line);
+    if (!*rest)
+      continue;
+    char *key = strsep(&rest, "=");
+    if (!rest) {
+      fprintf(stderr, "missing '=': %s\n", key);
+      bad = 1;
+      continue;
+    }
+    char *val = trim(rest);
+    key = trim(key);
+
+    int slot = cfg_slot(key);
+    if (slot >= 0)
+      seen |= 1u << slot;
+
+    switch (slot) {
+    case CFG_KEYS:
+      bad |= parse_keys(val);
+      break;
+    case CFG_WINDOW:
+      bad |= parse_pair(val, &g_win_w, &g_win_h);
+      break;
+    case CFG_POSITION:
+      bad |= parse_pair(val, &g_win_x, &g_win_y);
+      break;
+    case CFG_KEY_WIDTH:
+      g_key_w = atoi(val);
+      break;
+    case CFG_KEY_MARGIN:
+      g_key_margin = atoi(val);
+      break;
+    case CFG_BAR_WIDTH:
+      g_bar_width = atoi(val);
+      break;
+    case CFG_BAR_SPEED:
+      g_bar_speed = (float)atof(val);
+      break;
+    case CFG_FPS:
+      g_fps = (float)atof(val);
+      break;
+    case CFG_COLOR:
+      if (*val == '#')
+        val++;
+      g_color = strtoul(val, NULL, 16);
+      break;
+    default:
+      fprintf(stderr, "unknown config: %s\n", key);
+      bad = 1;
+      break;
+    }
+    if (cfg_slot(key) >= 0)
+      seen |= 1u << cfg_slot(key);
+  }
+  fclose(f);
+
+  for (int i = 0; i < CFG_COUNT; i++) {
+    if (!(seen & (1u << i))) {
+      fprintf(stderr, "missing config: %s\n", cfg_names[i]);
+      bad = 1;
+    }
+  }
+
+  if (bad)
+    return -1;
+  return 0;
 }
 
 static inline unsigned int blend(unsigned int dst, unsigned int src) {
@@ -301,10 +422,6 @@ static inline unsigned int blend(unsigned int dst, unsigned int src) {
   return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-static void clear_buffer(void) {
-  memset(g_pixels, 0, WIN_W * WIN_H * sizeof(unsigned int));
-}
-
 static void fill_rect(int x0, int y0, int w, int h, unsigned int color) {
   int x1 = x0 + w;
   int y1 = y0 + h;
@@ -312,29 +429,16 @@ static void fill_rect(int x0, int y0, int w, int h, unsigned int color) {
     x0 = 0;
   if (y0 < 0)
     y0 = 0;
-  if (x1 > WIN_W)
-    x1 = WIN_W;
-  if (y1 > WIN_H)
-    y1 = WIN_H;
+  if (x1 > g_win_w)
+    x1 = g_win_w;
+  if (y1 > g_win_h)
+    y1 = g_win_h;
   for (int y = y0; y < y1; y++) {
-    unsigned int *row = &g_pixels[y * WIN_W];
+    unsigned int *row = &g_pixels[y * g_win_w];
     for (int x = x0; x < x1; x++) {
       row[x] = blend(row[x], color);
     }
   }
-}
-
-static void fill_rect_alpha(int x0, int y0, int w, int h, unsigned int rgb,
-                            float alpha) {
-  if (alpha <= 0.0f)
-    return;
-  if (alpha >= 1.0f) {
-    fill_rect(x0, y0, w, h, rgb | 0xFF000000);
-    return;
-  }
-  unsigned int a = (unsigned int)(alpha * 255.0f);
-  unsigned int color = (a << 24) | (rgb & 0xFFFFFF);
-  fill_rect(x0, y0, w, h, color);
 }
 
 static void add_rect(int x, int y, int w, int h) {
@@ -346,10 +450,10 @@ static void add_rect(int x, int y, int w, int h) {
     h += y;
     y = 0;
   }
-  if (x + w > WIN_W)
-    w = WIN_W - x;
-  if (y + h > WIN_H)
-    h = WIN_H - y;
+  if (x + w > g_win_w)
+    w = g_win_w - x;
+  if (y + h > g_win_h)
+    h = g_win_h - y;
   if (w <= 0 || h <= 0)
     return;
   if (g_rect_count == (int)(sizeof(g_rects) / sizeof(g_rects[0])))
@@ -364,21 +468,19 @@ static void add_rect(int x, int y, int w, int h) {
 static void draw_key(int idx) {
   int ix = (int)g_keys[idx].x;
   int iy = (int)g_keys[idx].y;
-  unsigned int rgb = g_color_bar & 0xFFFFFF;
-  float alpha = (g_color_bar >> 24) / 255.0f;
-  fill_rect_alpha(ix, iy, KEY_W, 2, rgb, alpha);
-  add_rect(ix, iy, KEY_W, 2);
+  fill_rect(ix, iy, g_key_w, 2, g_color);
+  add_rect(ix, iy, g_key_w, 2);
 }
 
 static void draw_bar(const Bar *b) {
   if (b->alpha <= 0.0f)
     return;
-  int bw = BAR_WIDTH;
+  int bw = g_bar_width;
   int bh = (int)b->height;
   int bx = (int)(b->x - bw / 2.0f);
   int by = (int)(b->y - bh);
-  unsigned int rgb = g_color_bar & 0xFFFFFF;
-  fill_rect_alpha(bx, by, bw, bh, rgb, b->alpha);
+  unsigned int a = (unsigned int)(((g_color >> 24) & 0xFF) * b->alpha);
+  fill_rect(bx, by, bw, bh, (a << 24) | (g_color & 0xFFFFFF));
   add_rect(bx, by, bw, bh);
 }
 
@@ -395,24 +497,21 @@ static void present_buffer(void) {
     return;
   if (!g_ximg) {
     g_ximg = XCreateImage(g_dpy, g_visual, g_depth, ZPixmap, 0,
-                          (char *)g_pixels, WIN_W, WIN_H, 32, 0);
+                          (char *)g_pixels, g_win_w, g_win_h, 32, 0);
   }
-  XPutImage(g_dpy, g_win, g_gc, g_ximg, 0, 0, 0, 0, WIN_W, WIN_H);
+  XPutImage(g_dpy, g_win, g_gc, g_ximg, 0, 0, 0, 0, g_win_w, g_win_h);
 }
 
 static void init_keys(void) {
-  if (g_key_count > MAX_KEYS)
-    g_key_count = MAX_KEYS;
-
-  int total_w = g_key_count * KEY_W + (g_key_count - 1) * KEY_MARGIN;
-  int start_x = (WIN_W - total_w) / 2;
-  int key_y = WIN_H - 20;
+  int total_w = g_key_count * g_key_w + (g_key_count - 1) * g_key_margin;
+  int start_x = (g_win_w - total_w) / 2;
+  int key_y = g_win_h - 20;
 
   for (int i = 0; i < g_key_count; i++) {
-    g_keys[i].keycode = name_to_keycode(g_key_names[i]);
+    g_keys[i].keycode = name_to_keycode(g_cfg_keys[i]);
     g_keys[i].pressed = 0;
     g_keys[i].hold_bar = NULL;
-    g_keys[i].x = start_x + i * (KEY_W + KEY_MARGIN);
+    g_keys[i].x = start_x + i * (g_key_w + g_key_margin);
     g_keys[i].y = key_y;
   }
 }
@@ -426,7 +525,7 @@ static Bar *alloc_bar(void) {
 }
 
 static void update_and_render(double dt) {
-  clear_buffer();
+  memset(g_pixels, 0, g_win_w * g_win_h * sizeof(unsigned int));
 
   pthread_mutex_lock(&g_lock);
 
@@ -438,9 +537,9 @@ static void update_and_render(double dt) {
       continue;
 
     if (b->active == 1) {
-      b->height += (float)(BAR_SPEED * dt);
+      b->height += (float)(g_bar_speed * dt);
     } else {
-      b->y -= (float)(BAR_SPEED * dt);
+      b->y -= (float)(g_bar_speed * dt);
     }
     if (b->y < 0.0f) {
       b->active = 0;
@@ -481,8 +580,7 @@ static void *input_thread(void *arg) {
         Bar *b = alloc_bar();
         if (b) {
           b->active = 1;
-          b->key_idx = i;
-          b->x = g_keys[i].x + KEY_W / 2.0f;
+          b->x = g_keys[i].x + g_key_w / 2.0f;
           b->y = g_keys[i].y;
           b->height = 0.0f;
           b->alpha = 1.0f;
@@ -501,13 +599,14 @@ static void *input_thread(void *arg) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1) {
-    g_key_names = (const char **)(argv + 1);
-    g_key_count = argc - 1;
-  } else {
-    perror("usage: keyviewer KEY1 KEY2 ...\n");
+  const char *path = argc > 2 && !strcmp(argv[1], "-c") ? argv[2] : NULL;
+  if (!path) {
+    fprintf(stderr, "usage: keyviewer -c path/to/config\n");
     return 1;
   }
+  if (load_config(path) < 0)
+    return 1;
+
   XInitThreads();
   g_dpy = XOpenDisplay(NULL);
   XSetErrorHandler(x_error_handler);
@@ -554,7 +653,7 @@ int main(int argc, char **argv) {
     update_and_render(dt);
 
     double elapsed = now_sec() - t;
-    double sleep_us = FRAME_US - elapsed * 1e6;
+    double sleep_us = 1e6 / g_fps - elapsed * 1e6;
     if (sleep_us > 0)
       usleep((useconds_t)sleep_us);
   }
