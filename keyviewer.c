@@ -35,7 +35,6 @@ typedef struct {
   int active;
   float x, y;
   float height;
-  float alpha;
 } Bar;
 
 typedef struct {
@@ -375,7 +374,7 @@ static int load_config(const char *path) {
     case CFG_COLOR:
       if (*val == '#')
         val++;
-      g_color = strtoul(val, NULL, 16);
+      g_color = 0xFF000000u | (strtoul(val, NULL, 16) & 0xFFFFFF);
       break;
     default:
       fprintf(stderr, "unknown config: %s\n", key);
@@ -399,29 +398,6 @@ static int load_config(const char *path) {
   return 0;
 }
 
-static inline unsigned int blend(unsigned int dst, unsigned int src) {
-  unsigned int sa = (src >> 24) & 0xFF;
-  if (sa == 0)
-    return dst;
-  if (sa == 255)
-    return src;
-  unsigned int da = (dst >> 24) & 0xFF;
-  unsigned int sr = (src >> 16) & 0xFF;
-  unsigned int sg = (src >> 8) & 0xFF;
-  unsigned int sb = (src >> 0) & 0xFF;
-  unsigned int dr = (dst >> 16) & 0xFF;
-  unsigned int dg = (dst >> 8) & 0xFF;
-  unsigned int db = (dst >> 0) & 0xFF;
-
-  unsigned int r = (sr * sa + dr * (255 - sa)) / 255;
-  unsigned int g = (sg * sa + dg * (255 - sa)) / 255;
-  unsigned int b = (sb * sa + db * (255 - sa)) / 255;
-  unsigned int a = sa + da * (255 - sa) / 255;
-  if (a > 255)
-    a = 255;
-  return (a << 24) | (r << 16) | (g << 8) | b;
-}
-
 static void fill_rect(int x0, int y0, int w, int h, unsigned int color) {
   int x1 = x0 + w;
   int y1 = y0 + h;
@@ -436,7 +412,7 @@ static void fill_rect(int x0, int y0, int w, int h, unsigned int color) {
   for (int y = y0; y < y1; y++) {
     unsigned int *row = &g_pixels[y * g_win_w];
     for (int x = x0; x < x1; x++) {
-      row[x] = blend(row[x], color);
+      row[x] = color;
     }
   }
 }
@@ -473,14 +449,11 @@ static void draw_key(int idx) {
 }
 
 static void draw_bar(const Bar *b) {
-  if (b->alpha <= 0.0f)
-    return;
   int bw = g_bar_width;
   int bh = (int)b->height;
   int bx = (int)(b->x - bw / 2.0f);
   int by = (int)(b->y - bh);
-  unsigned int a = (unsigned int)(((g_color >> 24) & 0xFF) * b->alpha);
-  fill_rect(bx, by, bw, bh, (a << 24) | (g_color & 0xFFFFFF));
+  fill_rect(bx, by, bw, bh, g_color);
   add_rect(bx, by, bw, bh);
 }
 
@@ -583,7 +556,6 @@ static void *input_thread(void *arg) {
           b->x = g_keys[i].x + g_key_w / 2.0f;
           b->y = g_keys[i].y;
           b->height = 0.0f;
-          b->alpha = 1.0f;
           g_keys[i].hold_bar = b;
         }
       } else if (!pressed && g_keys[i].was_pressed) {
