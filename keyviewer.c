@@ -61,8 +61,6 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_window_shown = 1;
 static Window g_target = 0;
 static double g_last_attach = 0;
-static XRectangle g_rects[MAX_BARS + MAX_KEYS + 1];
-static int g_rect_count;
 
 static int x_error_handler(Display *dpy, XErrorEvent *ev) {
   if (ev->error_code != BadWindow)
@@ -238,7 +236,6 @@ static void attach_to_target(void) {
   g_win_x = rel_x;
   g_win_y = rel_y;
   g_target = target;
-  fprintf(stderr, "attached to 0x%lx\n", target);
 }
 
 static KeyCode name_to_keycode(const char *name) {
@@ -417,35 +414,10 @@ static void fill_rect(int x0, int y0, int w, int h, unsigned int color) {
   }
 }
 
-static void add_rect(int x, int y, int w, int h) {
-  if (x < 0) {
-    w += x;
-    x = 0;
-  }
-  if (y < 0) {
-    h += y;
-    y = 0;
-  }
-  if (x + w > g_win_w)
-    w = g_win_w - x;
-  if (y + h > g_win_h)
-    h = g_win_h - y;
-  if (w <= 0 || h <= 0)
-    return;
-  if (g_rect_count == (int)(sizeof(g_rects) / sizeof(g_rects[0])))
-    return;
-  XRectangle *r = &g_rects[g_rect_count++];
-  r->x = (short)x;
-  r->y = (short)y;
-  r->width = (unsigned short)w;
-  r->height = (unsigned short)h;
-}
-
 static void draw_key(int idx) {
   int ix = (int)g_keys[idx].x;
   int iy = (int)g_keys[idx].y;
   fill_rect(ix, iy, g_key_w, 2, g_color);
-  add_rect(ix, iy, g_key_w, 2);
 }
 
 static void draw_bar(const Bar *b) {
@@ -454,15 +426,6 @@ static void draw_bar(const Bar *b) {
   int bx = (int)(b->x - bw / 2.0f);
   int by = (int)(b->y - bh);
   fill_rect(bx, by, bw, bh, g_color);
-  add_rect(bx, by, bw, bh);
-}
-
-static void apply_shape(void) {
-  if (!g_win)
-    return;
-
-  XShapeCombineRectangles(g_dpy, g_win, ShapeBounding, 0, 0, g_rects,
-                          g_rect_count, ShapeSet, Unsorted);
 }
 
 static void present_buffer(void) {
@@ -502,8 +465,6 @@ static void update_and_render(double dt) {
 
   pthread_mutex_lock(&g_lock);
 
-  g_rect_count = 0;
-
   for (int i = 0; i < MAX_BARS; i++) {
     Bar *b = &g_bars[i];
     if (b->active == 0)
@@ -528,7 +489,6 @@ static void update_and_render(double dt) {
 
   pthread_mutex_unlock(&g_lock);
 
-  apply_shape();
   present_buffer();
 }
 
